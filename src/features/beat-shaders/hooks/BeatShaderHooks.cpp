@@ -1,0 +1,168 @@
+#include <Geode/Geode.hpp>
+#include <Geode/ui/NodeEvent.hpp>
+#include <Geode/modify/MenuLayer.hpp>
+#include <Geode/modify/CreatorLayer.hpp>
+#include <Geode/modify/LevelInfoLayer.hpp>
+#include <Geode/modify/LevelSelectLayer.hpp>
+#include <Geode/modify/LevelBrowserLayer.hpp>
+#include <Geode/modify/LevelSearchLayer.hpp>
+#include <Geode/modify/LeaderboardsLayer.hpp>
+#include <Geode/modify/ProfilePage.hpp>
+#include <Geode/modify/GJGarageLayer.hpp>
+
+#include "../services/BeatShaderManager.hpp"
+#include "../../../framework/HookConventions.hpp"
+
+using namespace geode::prelude;
+
+namespace {
+
+void apply(cocos2d::CCLayer* layer, char const* key) {
+    if (!layer) return;
+    paimon::beat_shaders::BeatShaderManager::get().applyToLayer(layer, key);
+}
+
+template <class Hook>
+void cancelDeferredApplyOnExit(Hook* hook) {
+    hook->addOnExitCallback([hook] {
+        hook->unschedule(schedule_selector(Hook::deferredApply));
+        return true;
+    });
+}
+
+} // anonymous namespace
+
+class $modify(PaimonBeatMenuHook, MenuLayer) {
+    static void onModify(auto& self) {
+        paimon::hooks::veryLatePost(self, "MenuLayer::init");
+    }
+    bool init() override {
+        if (!MenuLayer::init()) return false;
+        this->scheduleOnce(schedule_selector(PaimonBeatMenuHook::deferredApply), 0.f);
+        cancelDeferredApplyOnExit(this);
+        return true;
+    }
+    void deferredApply(float) {
+        apply(this, "menu");
+    }
+};
+
+class $modify(PaimonBeatCreatorHook, CreatorLayer) {
+    static void onModify(auto& self) {
+        paimon::hooks::veryLatePost(self, "CreatorLayer::init");
+    }
+    bool init() override {
+        if (!CreatorLayer::init()) return false;
+        this->scheduleOnce(schedule_selector(PaimonBeatCreatorHook::deferredApply), 0.f);
+        cancelDeferredApplyOnExit(this);
+        return true;
+    }
+    void deferredApply(float) {
+        apply(this, "creator");
+    }
+};
+
+class $modify(PaimonBeatLevelInfoHook, LevelInfoLayer) {
+    static void onModify(auto& self) {
+        paimon::hooks::veryLatePost(self, "LevelInfoLayer::init");
+    }
+    bool init(GJGameLevel* level, bool challenge) {
+        if (!LevelInfoLayer::init(level, challenge)) return false;
+        this->scheduleOnce(schedule_selector(PaimonBeatLevelInfoHook::deferredApply), 0.f);
+        cancelDeferredApplyOnExit(this);
+        return true;
+    }
+    void deferredApply(float) {
+        apply(this, "levelinfo");
+    }
+};
+
+class $modify(PaimonBeatLevelSelectHook, LevelSelectLayer) {
+    static void onModify(auto& self) {
+        paimon::hooks::afterNodeIdsOrLate(self, "LevelSelectLayer::init");
+    }
+    bool init(int p) {
+        if (!LevelSelectLayer::init(p)) return false;
+        this->scheduleOnce(schedule_selector(PaimonBeatLevelSelectHook::deferredApply), 0.f);
+        cancelDeferredApplyOnExit(this);
+        return true;
+    }
+    void deferredApply(float) {
+        apply(this, "levelselect");
+    }
+};
+
+class $modify(PaimonBeatBrowserHook, LevelBrowserLayer) {
+    static void onModify(auto& self) {
+        paimon::hooks::afterNodeIdsOrLate(self, "LevelBrowserLayer::init");
+    }
+    bool init(GJSearchObject* obj) {
+        if (!LevelBrowserLayer::init(obj)) return false;
+        this->scheduleOnce(schedule_selector(PaimonBeatBrowserHook::deferredApply), 0.f);
+        cancelDeferredApplyOnExit(this);
+        return true;
+    }
+    void deferredApply(float) {
+        apply(this, "browser");
+    }
+};
+
+class $modify(PaimonBeatSearchHook, LevelSearchLayer) {
+    static void onModify(auto& self) {
+        paimon::hooks::afterNodeIdsOrLate(self, "LevelSearchLayer::init");
+    }
+    bool init(int p) {
+        if (!LevelSearchLayer::init(p)) return false;
+        this->scheduleOnce(schedule_selector(PaimonBeatSearchHook::deferredApply), 0.f);
+        cancelDeferredApplyOnExit(this);
+        return true;
+    }
+    void deferredApply(float) {
+        apply(this, "search");
+    }
+};
+
+class $modify(PaimonBeatLeaderboardsHook, LeaderboardsLayer) {
+    static void onModify(auto& self) {
+        paimon::hooks::afterNodeIdsOrLate(self, "LeaderboardsLayer::init");
+    }
+    bool init(LeaderboardType type, LeaderboardStat stat) {
+        if (!LeaderboardsLayer::init(type, stat)) return false;
+        this->scheduleOnce(schedule_selector(PaimonBeatLeaderboardsHook::deferredApply), 0.f);
+        cancelDeferredApplyOnExit(this);
+        return true;
+    }
+    void deferredApply(float) {
+        apply(this, "leaderboards");
+    }
+};
+
+class $modify(PaimonBeatProfileHook, ProfilePage) {
+    static void onModify(auto& self) {
+        paimon::hooks::afterNodeIdsOrLate(self, "ProfilePage::init");
+    }
+    bool init(int accountID, bool ownProfile) {
+        if (!ProfilePage::init(accountID, ownProfile)) return false;
+        this->scheduleOnce(schedule_selector(PaimonBeatProfileHook::deferredApply), 0.f);
+        cancelDeferredApplyOnExit(this);
+        return true;
+    }
+    void deferredApply(float) {
+        apply(this, "profile");
+    }
+};
+
+class $modify(PaimonBeatGarageHook, GJGarageLayer) {
+    static void onModify(auto& self) {
+        paimon::hooks::afterNodeIdsOrLate(self, "GJGarageLayer::init");
+    }
+    bool init() override {
+        if (!GJGarageLayer::init()) return false;
+        this->scheduleOnce(schedule_selector(PaimonBeatGarageHook::deferredApply), 0.f);
+        cancelDeferredApplyOnExit(this);
+        return true;
+    }
+    void deferredApply(float) {
+        apply(this, "garage");
+    }
+};

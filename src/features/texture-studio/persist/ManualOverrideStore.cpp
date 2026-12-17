@@ -1,0 +1,188 @@
+#include "../../../utils/FilesystemPath.hpp"
+#include "ManualOverrideStore.hpp"
+#include "../../../utils/AtomicFileWrite.hpp"
+
+#include "LECodec.hpp"
+#include "SlotPaths.hpp"
+
+#include <Geode/utils/file.hpp>
+#include <Geode/utils/string.hpp>
+
+#include <cstring>
+#include <system_error>
+
+using namespace geode::prelude;
+
+namespace paimon::texture_studio {
+
+namespace {
+
+void appendMask(std::vector<std::uint8_t>& out, MaskBuffer const& m) {
+    out.insert(out.end(), m.data.begin(), m.data.end());
+}
+
+MaskBuffer makeBlankMask(int W, int H) {
+    MaskBuffer m;
+    m.width  = W;
+    m.height = H;
+    m.data.assign(static_cast<std::size_t>(W) * static_cast<std::size_t>(H), 0);
+    return m;
+}
+
+}  // anonymous namespace
+
+geode::Result<> ManualOverrideStore::save(std::filesystem::path const& path,
+                                          MaskSet const& masks) {
+    bool hasC1   = maskNonEmpty(masks.color1);
+    bool hasC2   = maskNonEmpty(masks.color2);
+    bool hasGlow = maskNonEmpty(masks.glow);
+    bool hasOL   = maskNonEmpty(masks.outline);
+
+    if (!(hasC1 || hasC2 || hasGlow || hasOL)) {
+        return Err("ManualOverrideStore::save: all masks empty for {}", paimon::paths::toUtf8(path));
+    }
+
+    int W = 0, H = 0;
+    auto pick = [&](MaskBuffer const& m) {
+        if (W == 0 && !m.empty()) { W = m.width; H = m.height; }
+    };
+    pick(masks.color1);
+    pick(masks.color2);
+    pick(masks.glow);
+    pick(masks.outline);
+
+    auto check = [&](MaskBuffer const& m, char const* role) -> geode::Result<> {
+        if (m.empty()) return Ok();
+        if (m.width != W || m.height != H) {
+            return Err("mask '{}' size {}x{} mismatches expected {}x{}",
+                role, m.width, m.height, W, H);
+        }
+        return Ok();
+    };
+    if (auto r = check(masks.color1,  "C1");      !r) return r;
+    if (auto r = check(masks.color2,  "C2");      !r) return r;
+    if (auto r = check(masks.glow,    "Glow");    !r) return r;
+    if (auto r = check(masks.outline, "Outline"); !r) return r;
+
+    std::uint16_t flags = 0;
+    if (hasC1)   flags |= kFlagHasC1;
+    if (hasC2)   flags |= kFlagHasC2;
+    if (hasGlow) flags |= kFlagHasGlow;
+    if (hasOL)   flags |= kFlagHasOutline;
+
+    std::vector<std::uint8_t> buf;
+    buf.reserve(16 + static_cast<std::size_t>(W) * static_cast<std::size_t>(H) * 4);
+
+    writeU32LE(buf, kMagic);
+    writeU16LE(buf, kVersion);
+    writeU16LE(buf, flags);
+    writeU32LE(buf, static_cast<std::uint32_t>(W));
+    writeU32LE(buf, static_cast<std::uint32_t>(H));
+
+    if (hasC1)   appendMask(buf, masks.color1);
+    if (hasC2)   appendMask(buf, masks.color2);
+    if (hasGlow) appendMask(buf, masks.glow);
+    if (hasOL)   appendMask(buf, masks.outline);
+
+    std::error_code ec;
+    auto parent = path.parent_path();
+    if (!parent.empty()) {
+        std::filesystem::create_directories(parent, ec);
+        if (ec) {
+            return Err("create_directories {}: {}", paimon::paths::toUtf8(parent), ec.message());
+        }
+    }
+
+    if (!paimon::file::writeAtomically(path, std::span<uint8_t const>(buf.data(), buf.size()))) {
+        return Err("atomic write failed: {}", paimon::paths::toUtf8(path));
+    }
+    return Ok();
+}
+
+geode::Result<MaskSet> ManualOverrideStore::load(std::filesystem::path const& path) {
+    std::error_code ec;
+    auto size = std::filesystem::file_size(path, ec);
+    if (ec || size > 16 + 4ull * 8192ull * 8192ull) {
+        return Err("invalid override file size for {}",
+            paimon::paths::toUtf8(path));
+    }
+    auto rd = geode::utils::file::readBinary(paimon::paths::toSdkPath(path));
+    if (!rd) {
+        return Err("readBinary {}: {}", paimon::paths::toUtf8(path), rd.unwrapErr());
+    }
+    auto const& bytes = rd.unwrap();
+    if (bytes.size() < 16) {
+        return Err("override too small ({} bytes)", bytes.size());
+    }
+
+    if (readU32LE(bytes.data()) != kMagic) {
+        return Err("bad magic in override file");
+    }
+    auto version = readU16LE(bytes.data() + 4);
+    if (version != kVersion) {
+        return Err("unsupported override version: {}", version);
+    }
+    std::uint16_t flags = readU16LE(bytes.data() + 6);
+    int W = static_cast<int>(readU32LE(bytes.data() + 8));
+    int H = static_cast<int>(readU32LE(bytes.data() + 12));
+    if (W <= 0 || H <= 0 || W > 8192 || H > 8192) {
+        return Err("override has invalid dims {}x{}", W, H);
+    }
+
+    std::size_t per = static_cast<std::size_t>(W) * static_cast<std::size_t>(H);
+    int presentCount = 0;
+    for (auto bit : {kFlagHasC1, kFlagHasC2, kFlagHasGlow, kFlagHasOutline}) {
+        if (flags & bit) ++presentCount;
+    }
+    std::size_t expected = 16 + per * static_cast<std::size_t>(presentCount);
+    if (bytes.size() != expected) {
+        return Err("override size mismatch: expected {} bytes, got {}",
+            expected, bytes.size());
+    }
+
+    MaskSet out;
+    out.color1  = makeBlankMask(W, H);
+    out.color2  = makeBlankMask(W, H);
+    out.glow    = makeBlankMask(W, H);
+    out.outline = makeBlankMask(W, H);
+
+    std::size_t off = 16;
+    auto readBlock = [&](MaskBuffer& m) {
+        std::memcpy(m.data.data(), bytes.data() + off, per);
+        off += per;
+    };
+    if (flags & kFlagHasC1)      readBlock(out.color1);
+    if (flags & kFlagHasC2)      readBlock(out.color2);
+    if (flags & kFlagHasGlow)    readBlock(out.glow);
+    if (flags & kFlagHasOutline) readBlock(out.outline);
+
+    return Ok(std::move(out));
+}
+
+geode::Result<> ManualOverrideStore::saveForSlot(std::string_view slotId,
+                                                 std::string_view spriteName,
+                                                 MaskSet const& masks) {
+    if (auto r = SlotPaths::ensureSlotDirs(slotId); !r) return r;
+    return save(SlotPaths::overrideFile(slotId, spriteName), masks);
+}
+
+geode::Result<MaskSet> ManualOverrideStore::loadForSlot(std::string_view slotId,
+                                                        std::string_view spriteName) {
+    return load(SlotPaths::overrideFile(slotId, spriteName));
+}
+
+geode::Result<> ManualOverrideStore::deleteForSlot(std::string_view slotId,
+                                                   std::string_view spriteName) {
+    auto path = SlotPaths::overrideFile(slotId, spriteName);
+    std::error_code ec;
+    if (!std::filesystem::exists(path, ec)) {
+        return Ok();
+    }
+    std::filesystem::remove(path, ec);
+    if (ec) {
+        return Err("remove {}: {}", paimon::paths::toUtf8(path), ec.message());
+    }
+    return Ok();
+}
+
+}  // namespace paimon::texture_studio

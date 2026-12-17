@@ -1,0 +1,66 @@
+#include "../../../core/modules/ModuleRegistry.hpp"
+#include "../../../framework/HookConventions.hpp"
+#include "../../editor-suite/EditorAssets.hpp"
+#include "../../editor-suite/EditorHelpers.hpp"
+#include "../ui/GifImportPopup.hpp"
+
+#include <Geode/Geode.hpp>
+#include <Geode/loader/SettingV3.hpp>
+#include <Geode/modify/EditorUI.hpp>
+
+using namespace geode::prelude;
+
+namespace {
+
+bool enabled() {
+    return paimon::modules::isEnabled("paimbnails.gifimport.editor");
+}
+
+void openImporter() {
+    auto* scene = CCDirector::get()->getRunningScene();
+    if (!scene || scene->getChildByID("gif-import-popup"_spr)) return;
+    if (auto* popup = paimon::gifimport::GifImportPopup::create()) popup->show();
+}
+
+} // namespace
+
+class $modify(PaimonGifImportEditorUI, EditorUI) {
+    static void onModify(auto& self) {
+        paimon::hooks::afterNodeIdsOrLate(self, "EditorUI::init");
+    }
+
+    $override
+    bool init(LevelEditorLayer* editorLayer) {
+        if (!EditorUI::init(editorLayer)) return false;
+        if (!enabled()) return true;
+
+        auto* button = paimon::editor::assets::squareButton(
+            "paim_gif_import.png",
+            {"GJ_downloadBtn_001.png", "GJ_artBtn_001.png", "GJ_optionsBtn_001.png"},
+            0.9f,
+            EditorBaseColor::Green,
+            [] { openImporter(); },
+            paimon::editor::toolbarToggleSize(this)
+        );
+        if (!button) return true;
+        button->setID("gif-import-button"_spr);
+
+        paimon::editor::addToolbarButton(
+            this,
+            button,
+            "gif-import-menu"_spr,
+            {28.f, CCDirector::get()->getWinSize().height - 128.f}
+        );
+        return true;
+    }
+};
+
+$execute {
+    KeybindSettingPressedEventV3(Mod::get(), "gif-import-keybind").listen(
+        +[](Keybind const&, bool down, bool repeat, double) {
+            if (!down || repeat || !enabled() || !LevelEditorLayer::get()) return;
+            if (paimon::editor::focusedTextInput()) return;
+            openImporter();
+        }
+    ).leak();
+}

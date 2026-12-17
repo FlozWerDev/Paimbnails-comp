@@ -1,0 +1,113 @@
+#include "LevelTagsGatePopup.hpp"
+
+#include "../../../ui/PaimonUI.hpp"
+#include "../../../utils/DynamicPopupRegistry.hpp"
+#include "../../../utils/Localization.hpp"
+
+#include <Geode/binding/ButtonSprite.hpp>
+#include <Geode/binding/CCMenuItemSpriteExtra.hpp>
+#include <Geode/ui/GeodeUI.hpp>
+#include <Geode/ui/TextArea.hpp>
+
+using namespace geode::prelude;
+using namespace cocos2d;
+
+namespace paimon::foryou {
+
+namespace {
+constexpr float kPopupWidth = 350.f;
+constexpr float kPopupHeight = 216.f;
+}
+
+LevelTagsGatePopup* LevelTagsGatePopup::create(std::function<void()> onContinue) {
+    auto ret = new LevelTagsGatePopup();
+    if (ret && ret->init(std::move(onContinue))) {
+        ret->autorelease();
+        return ret;
+    }
+    CC_SAFE_DELETE(ret);
+    return nullptr;
+}
+
+void LevelTagsGatePopup::openModPage() {
+    // geode shows its own error popup when the servers don't know the id.
+    geode::openInfoPopup(std::string(kLevelTagsModID));
+}
+
+bool LevelTagsGatePopup::init(std::function<void()> onContinue) {
+    if (!PaimonPopup::init(kPopupWidth, kPopupHeight)) return false;
+    paimon::markDynamicPopup(this);
+
+    m_onContinue = std::move(onContinue);
+
+    auto const content = m_mainLayer->getContentSize();
+    float const cx = content.width / 2.f;
+
+    this->setTitle(Localization::get().getString("foryou.tags_gate_title").c_str());
+    this->addInfoButton(Localization::get().getString("foryou.tags_gate_title").c_str(),
+        "<cg>Install</c> opens the Level Tags mod so recommendations can use tags. "
+        "<cy>Later</c> keeps browsing without them.");
+
+    // the explanation sits in a recessed gd panel rather than floating on the
+    // brown backdrop, matching how the rest of the game frames body text.
+    float const panelW = kPopupWidth - 40.f;
+    float const panelH = 86.f;
+    float const panelTop = content.height - 42.f;
+
+    if (auto* inset = paimon::ui::makeInset({panelW, panelH})) {
+        inset->setPosition({cx - panelW / 2.f, panelTop - panelH});
+        m_mainLayer->addChild(inset, -1);
+    }
+
+    auto body = SimpleTextArea::create(
+        Localization::get().getString("foryou.tags_gate_body"),
+        "chatFont.fnt", 0.55f, panelW - 22.f);
+    if (body) {
+        body->setAlignment(kCCTextAlignmentCenter);
+        body->setAnchorPoint({0.5f, 1.f});
+        body->setPosition({cx, panelTop - 10.f});
+        m_mainLayer->addChild(body);
+    }
+
+    // install leads, so the recommended path is the obvious one.
+    auto installSpr = ButtonSprite::create(
+        Localization::get().getString("foryou.tags_gate_install").c_str(),
+        110, true, "bigFont.fnt", "GJ_button_01.png", 26.f, 0.6f);
+    if (installSpr) {
+        installSpr->setScale(0.78f);
+        auto installBtn = CCMenuItemSpriteExtra::create(
+            installSpr, this, menu_selector(LevelTagsGatePopup::onInstall));
+        installBtn->setPosition({cx, 58.f});
+        installBtn->m_scaleMultiplier = 1.05f;
+        m_buttonMenu->addChild(installBtn);
+    }
+
+    auto laterSpr = ButtonSprite::create(
+        Localization::get().getString("foryou.tags_gate_later").c_str(),
+        76, true, "bigFont.fnt", "GJ_button_04.png", 18.f, 0.45f);
+    if (laterSpr) {
+        auto laterBtn = CCMenuItemSpriteExtra::create(
+            laterSpr, this, menu_selector(LevelTagsGatePopup::onContinueWithout));
+        laterBtn->setPosition({cx, 24.f});
+        laterBtn->m_scaleMultiplier = 1.05f;
+        m_buttonMenu->addChild(laterBtn);
+    }
+
+    return true;
+}
+
+void LevelTagsGatePopup::onInstall(CCObject*) {
+    // close first so the mod page isn't stacked behind our popup.
+    auto continueCallback = m_onContinue;
+    this->onClose(nullptr);
+    openModPage();
+    if (continueCallback) continueCallback();
+}
+
+void LevelTagsGatePopup::onContinueWithout(CCObject*) {
+    auto continueCallback = m_onContinue;
+    this->onClose(nullptr);
+    if (continueCallback) continueCallback();
+}
+
+} // namespace paimon::foryou

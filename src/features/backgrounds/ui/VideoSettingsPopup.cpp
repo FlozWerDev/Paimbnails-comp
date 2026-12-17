@@ -1,0 +1,451 @@
+#include "VideoSettingsPopup.hpp"
+#include "../../../ui/PaimonUI.hpp"
+#include "../../../utils/DynamicPopupRegistry.hpp"
+#include "../../../core/Settings.hpp"
+#include "../../../utils/MainThreadDelay.hpp"
+#include "../services/LayerBackgroundManager.hpp"
+#include "../../../video/VideoDiskCache.hpp"
+#include "../../../video/VideoPlayer.hpp"
+#include <Geode/binding/ButtonSprite.hpp>
+#include <Geode/ui/PopupManager.hpp>
+
+using namespace geode::prelude;
+using namespace cocos2d;
+
+namespace {
+
+// step an option index with wraparound.
+void stepOptionIndex(int& index, int count, int dir) {
+    index = (index + dir + count) % count;
+}
+
+// persist an option; fps/quality also drop the settings snapshot so new
+// decode slots see the change immediately.
+template <typename T>
+void commitOption(char const* key, T const& value, bool invalidateCache) {
+    Mod::get()->setSavedValue(key, value);
+    if (invalidateCache) paimon::settings::internal::invalidateSettingsCache();
+    paimon::requestDeferredModSave();
+}
+
+// first index of `current` in `options`, or `fallback` when absent.
+template <typename T, typename U>
+int indexOfOption(std::vector<T> const& options, U const& current, int fallback) {
+    for (int i = 0; i < static_cast<int>(options.size()); i++) {
+        if (options[i] == current) return i;
+    }
+    return fallback;
+}
+
+} // namespace
+
+VideoSettingsPopup* VideoSettingsPopup::create() {
+    auto ret = new VideoSettingsPopup();
+    if (ret && ret->init()) {
+        ret->autorelease();
+        return ret;
+    }
+    CC_SAFE_DELETE(ret);
+    return nullptr;
+}
+
+bool VideoSettingsPopup::init() {
+    if (!PaimonPopup::init(340.f, 260.f)) return false;
+
+    this->setTitle("Video Settings");
+    this->addInfoButton("Video Settings",
+        "<cy>FPS</c>: lower limits save CPU. <cy>Quality</c>: decode resolution. "
+        "<cy>Blur</c>: softens the video; <cy>Intensity</c> shows only when a blur is active. "
+        "<cy>Rotation</c>: rotates the video. <cg>Changes apply instantly.</c>\n"
+        "<cr>Clear RAM</c> frees decode buffers; <cr>Clear Cache</c> deletes cached files on disk.");
+
+    auto content = m_mainLayer->getContentSize();
+    float cx = content.width / 2.f;
+
+    int currentFps = paimon::settings::video::fpsLimit();
+    m_fpsIndex = indexOfOption(FPS_OPTIONS, currentFps, 2);
+
+    int currentQuality = paimon::settings::video::videoQuality();
+    m_qualityIndex = indexOfOption(QUALITY_OPTIONS, currentQuality, 0);
+
+    std::string currentBlurType = paimon::settings::video::videoBlurType();
+    m_blurTypeIndex = indexOfOption(BLUR_TYPE_OPTIONS, currentBlurType, 0);
+
+    float currentIntensity = paimon::settings::video::videoBlurIntensity();
+    m_blurIntensityIndex = 4;
+    float minDiff = 1.0f;
+    for (int i = 0; i < (int)BLUR_INTENSITY_OPTIONS.size(); i++) {
+        float diff = std::abs(BLUR_INTENSITY_OPTIONS[i] - currentIntensity);
+        if (diff < minDiff) { minDiff = diff; m_blurIntensityIndex = i; }
+    }
+
+    int currentRotation = paimon::settings::video::videoRotation();
+    m_rotationIndex = indexOfOption(ROTATION_OPTIONS, currentRotation, 0);
+
+    auto menu = CCMenu::create();
+    menu->setPosition({0, 0});
+    m_mainLayer->addChild(menu, 10);
+
+    auto makeArrow = [&](float x, float y, SEL_MenuHandler sel, bool flip) {
+        auto spr = CCSprite::createWithSpriteFrameName("navArrowBtn_001.png");
+        spr->setFlipX(flip);
+        spr->setScale(0.35f);
+        auto btn = CCMenuItemSpriteExtra::create(spr, this, sel);
+        btn->setPosition({x, y});
+        menu->addChild(btn);
+    };
+
+
+    const float colSpacing = 170.f;
+    float leftCX  = cx - colSpacing / 2.f;
+    float rightCX = cx + colSpacing / 2.f;
+
+    const float rowSpacing = 30.f;
+    float topY = content.height - 46.f;
+
+    float panelW = colSpacing - 14.f;
+    float panelTop = topY + 16.f;
+    float panelBot = topY - rowSpacing * 3.f - 8.f;
+    float panelH = panelTop - panelBot;
+    for (float colCX : {leftCX, rightCX}) {
+        auto* inset = paimon::ui::makeInset({panelW, panelH});
+        inset->setPosition({colCX - panelW / 2.f, panelBot});
+        m_mainLayer->addChild(inset, 0);
+    }
+
+    auto colLayout = [&](float colCX) {
+        float titleX = colCX - 55.f;
+        float prevX  = colCX - 7.f;
+        float valX   = colCX + 33.f;
+        float nextX  = colCX + 71.f;
+        float toggleX = colCX + 48.f;
+        return std::make_tuple(titleX, prevX, valX, nextX, toggleX);
+    };
+
+    {
+        auto [titleX, prevX, valX, nextX, toggleX] = colLayout(leftCX);
+
+        auto header = CCLabelBMFont::create("Playback", "goldFont.fnt");
+        header->setScale(0.5f);
+        header->setPosition({leftCX, topY});
+        m_mainLayer->addChild(header, 1);
+
+        float fpsY     = topY - rowSpacing;
+        float qualityY = fpsY - rowSpacing;
+        float audioY   = qualityY - rowSpacing;
+
+        auto fpsTitle = CCLabelBMFont::create("FPS:", "bigFont.fnt");
+        fpsTitle->setScale(0.30f);
+        fpsTitle->setPosition({titleX, fpsY});
+        m_mainLayer->addChild(fpsTitle, 1);
+        makeArrow(prevX, fpsY, menu_selector(VideoSettingsPopup::onFpsPrev), true);
+        m_fpsLabel = CCLabelBMFont::create("30", "bigFont.fnt");
+        m_fpsLabel->setScale(0.38f);
+        m_fpsLabel->setColor({100, 255, 100});
+        m_fpsLabel->setPosition({valX, fpsY});
+        m_mainLayer->addChild(m_fpsLabel, 1);
+        makeArrow(nextX, fpsY, menu_selector(VideoSettingsPopup::onFpsNext), false);
+        updateFpsLabel();
+
+        auto qualityTitle = CCLabelBMFont::create("Quality:", "bigFont.fnt");
+        qualityTitle->setScale(0.30f);
+        qualityTitle->setPosition({titleX, qualityY});
+        m_mainLayer->addChild(qualityTitle, 1);
+        makeArrow(prevX, qualityY, menu_selector(VideoSettingsPopup::onQualityPrev), true);
+        m_qualityLabel = CCLabelBMFont::create("Auto", "bigFont.fnt");
+        m_qualityLabel->setScale(0.38f);
+        m_qualityLabel->setColor({100, 200, 255});
+        m_qualityLabel->setPosition({valX, qualityY});
+        m_mainLayer->addChild(m_qualityLabel, 1);
+        makeArrow(nextX, qualityY, menu_selector(VideoSettingsPopup::onQualityNext), false);
+        updateQualityLabel();
+
+        auto audioTitle = CCLabelBMFont::create("Audio:", "bigFont.fnt");
+        audioTitle->setScale(0.30f);
+        audioTitle->setPosition({titleX, audioY});
+        m_mainLayer->addChild(audioTitle, 1);
+        m_audioToggle = CCMenuItemToggler::createWithStandardSprites(
+            this, menu_selector(VideoSettingsPopup::onAudioToggle), 0.55f);
+        m_audioToggle->setPosition({toggleX, audioY});
+        m_audioToggle->toggle(paimon::settings::video::audioEnabled());
+        menu->addChild(m_audioToggle);
+    }
+
+    {
+        auto [titleX, prevX, valX, nextX, toggleX] = colLayout(rightCX);
+
+        auto header = CCLabelBMFont::create("Filters", "goldFont.fnt");
+        header->setScale(0.5f);
+        header->setPosition({rightCX, topY});
+        m_mainLayer->addChild(header, 1);
+
+        float blurTypeY = topY - rowSpacing;
+        float blurIntY  = blurTypeY - rowSpacing;
+
+        auto blurTitle = CCLabelBMFont::create("Blur:", "bigFont.fnt");
+        blurTitle->setScale(0.30f);
+        blurTitle->setPosition({titleX, blurTypeY});
+        m_mainLayer->addChild(blurTitle, 1);
+        makeArrow(prevX, blurTypeY, menu_selector(VideoSettingsPopup::onBlurTypePrev), true);
+        m_blurTypeLabel = CCLabelBMFont::create("None", "bigFont.fnt");
+        m_blurTypeLabel->setScale(0.35f);
+        m_blurTypeLabel->setColor({180, 180, 180});
+        m_blurTypeLabel->setPosition({valX, blurTypeY});
+        m_mainLayer->addChild(m_blurTypeLabel, 1);
+        makeArrow(nextX, blurTypeY, menu_selector(VideoSettingsPopup::onBlurTypeNext), false);
+        updateBlurTypeLabel();
+
+        m_blurIntensityTitleLabel = CCLabelBMFont::create("Intensity:", "bigFont.fnt");
+        m_blurIntensityTitleLabel->setScale(0.30f);
+        m_blurIntensityTitleLabel->setPosition({titleX, blurIntY});
+        m_mainLayer->addChild(m_blurIntensityTitleLabel, 1);
+
+        m_blurIntensityMenu = CCMenu::create();
+        m_blurIntensityMenu->setPosition({0, 0});
+        m_mainLayer->addChild(m_blurIntensityMenu, 10);
+
+        {
+            auto spr = CCSprite::createWithSpriteFrameName("navArrowBtn_001.png");
+            spr->setFlipX(true);
+            spr->setScale(0.35f);
+            auto btn = CCMenuItemSpriteExtra::create(spr, this, menu_selector(VideoSettingsPopup::onBlurIntensityPrev));
+            btn->setPosition({prevX, blurIntY});
+            m_blurIntensityMenu->addChild(btn);
+        }
+        m_blurIntensityLabel = CCLabelBMFont::create("50%", "bigFont.fnt");
+        m_blurIntensityLabel->setScale(0.38f);
+        m_blurIntensityLabel->setColor({255, 200, 100});
+        m_blurIntensityLabel->setPosition({valX, blurIntY});
+        m_mainLayer->addChild(m_blurIntensityLabel, 1);
+        {
+            auto spr = CCSprite::createWithSpriteFrameName("navArrowBtn_001.png");
+            spr->setScale(0.35f);
+            auto btn = CCMenuItemSpriteExtra::create(spr, this, menu_selector(VideoSettingsPopup::onBlurIntensityNext));
+            btn->setPosition({nextX, blurIntY});
+            m_blurIntensityMenu->addChild(btn);
+        }
+        updateBlurIntensityLabel();
+        updateBlurIntensityVisibility();
+
+        float rotationY = blurIntY - rowSpacing;
+        auto rotTitle = CCLabelBMFont::create("Rotation:", "bigFont.fnt");
+        rotTitle->setScale(0.30f);
+        rotTitle->setPosition({titleX, rotationY});
+        m_mainLayer->addChild(rotTitle, 1);
+        makeArrow(prevX, rotationY, menu_selector(VideoSettingsPopup::onRotationPrev), true);
+        m_rotationLabel = CCLabelBMFont::create("0", "bigFont.fnt");
+        m_rotationLabel->setScale(0.38f);
+        m_rotationLabel->setColor({100, 255, 200});
+        m_rotationLabel->setPosition({valX, rotationY});
+        m_mainLayer->addChild(m_rotationLabel, 1);
+        makeArrow(nextX, rotationY, menu_selector(VideoSettingsPopup::onRotationNext), false);
+        updateRotationLabel();
+    }
+
+    float cacheY = topY - rowSpacing * 3.f - 14.f - 28.f;
+
+    {
+        auto* cacheInset = paimon::ui::makeInset({content.width - 32.f, 34.f});
+        cacheInset->setPosition({16.f, cacheY - 17.f});
+        m_mainLayer->addChild(cacheInset, 0);
+    }
+
+    auto cacheHeader = CCLabelBMFont::create("Cache", "goldFont.fnt");
+    cacheHeader->setScale(0.42f);
+    cacheHeader->setPosition({cx, cacheY + 24.f});
+    m_mainLayer->addChild(cacheHeader, 1);
+
+    auto ramBtnSpr = ButtonSprite::create("Clear RAM", 76, true, "bigFont.fnt", "GJ_button_06.png", 18.f, 0.40f);
+    auto ramBtn = CCMenuItemSpriteExtra::create(ramBtnSpr, this, menu_selector(VideoSettingsPopup::onClearRAM));
+    ramBtn->setPosition({cx - 85.f, cacheY});
+    menu->addChild(ramBtn);
+
+    m_ramLabel = CCLabelBMFont::create("0 MB", "chatFont.fnt");
+    m_ramLabel->setScale(0.48f);
+    m_ramLabel->setColor({100, 255, 100});
+    m_ramLabel->setPosition({cx - 15.f, cacheY});
+    m_mainLayer->addChild(m_ramLabel, 1);
+    updateRAMLabel();
+
+    auto cacheBtnSpr = ButtonSprite::create("Clear Cache", 88, true, "bigFont.fnt", "GJ_button_06.png", 18.f, 0.40f);
+    auto cacheBtn = CCMenuItemSpriteExtra::create(cacheBtnSpr, this, menu_selector(VideoSettingsPopup::onClearDiskCache));
+    cacheBtn->setPosition({cx + 75.f, cacheY});
+    menu->addChild(cacheBtn);
+
+    auto infoLabel = CCLabelBMFont::create(
+        "Lower FPS = less CPU usage. Changes apply instantly.",
+        "chatFont.fnt");
+    infoLabel->setScale(0.48f);
+    infoLabel->setColor({140, 140, 140});
+    infoLabel->setAlignment(kCCTextAlignmentCenter);
+    infoLabel->setPosition({cx, cacheY - 24.f});
+    m_mainLayer->addChild(infoLabel, 1);
+
+    paimon::markDynamicPopup(this);
+    return true;
+}
+
+
+void VideoSettingsPopup::onFpsPrev(CCObject*) {
+    stepOptionIndex(m_fpsIndex, static_cast<int>(FPS_OPTIONS.size()), -1);
+    int newFPS = FPS_OPTIONS[m_fpsIndex];
+    commitOption("video-fps-limit", newFPS, true);
+    LayerBackgroundManager::get().broadcastFPSUpdate(newFPS);
+    updateFpsLabel();
+}
+
+void VideoSettingsPopup::onFpsNext(CCObject*) {
+    stepOptionIndex(m_fpsIndex, static_cast<int>(FPS_OPTIONS.size()), 1);
+    int newFPS = FPS_OPTIONS[m_fpsIndex];
+    commitOption("video-fps-limit", newFPS, true);
+    LayerBackgroundManager::get().broadcastFPSUpdate(newFPS);
+    updateFpsLabel();
+}
+
+void VideoSettingsPopup::updateFpsLabel() {
+    if (!m_fpsLabel) return;
+    m_fpsLabel->setString(fmt::format("{}", FPS_OPTIONS[m_fpsIndex]).c_str());
+}
+
+
+void VideoSettingsPopup::onQualityPrev(CCObject*) {
+    stepOptionIndex(m_qualityIndex, static_cast<int>(QUALITY_OPTIONS.size()), -1);
+    commitOption("video-quality", QUALITY_OPTIONS[m_qualityIndex], true);
+    updateQualityLabel();
+}
+
+void VideoSettingsPopup::onQualityNext(CCObject*) {
+    stepOptionIndex(m_qualityIndex, static_cast<int>(QUALITY_OPTIONS.size()), 1);
+    commitOption("video-quality", QUALITY_OPTIONS[m_qualityIndex], true);
+    updateQualityLabel();
+}
+
+void VideoSettingsPopup::updateQualityLabel() {
+    if (!m_qualityLabel) return;
+    m_qualityLabel->setString(QUALITY_NAMES[m_qualityIndex]);
+    switch (m_qualityIndex) {
+        case 0: m_qualityLabel->setColor({100, 200, 255}); break;
+        case 1: m_qualityLabel->setColor({255, 100, 100}); break;
+        case 2: m_qualityLabel->setColor({255, 220, 100}); break;
+        case 3: m_qualityLabel->setColor({100, 255, 100}); break;
+    }
+}
+
+
+void VideoSettingsPopup::onAudioToggle(CCObject* sender) {
+    auto toggle = typeinfo_cast<CCMenuItemToggler*>(sender);
+    if (!toggle) return;
+    bool enabled = !toggle->isToggled();
+    Mod::get()->setSavedValue("video-audio-enabled", enabled);
+    paimon::requestDeferredModSave();
+}
+
+
+void VideoSettingsPopup::onBlurTypePrev(CCObject*) {
+    stepOptionIndex(m_blurTypeIndex, static_cast<int>(BLUR_TYPE_OPTIONS.size()), -1);
+    commitOption("video-blur-type", BLUR_TYPE_OPTIONS[m_blurTypeIndex], false);
+    updateBlurTypeLabel();
+    updateBlurIntensityVisibility();
+}
+
+void VideoSettingsPopup::onBlurTypeNext(CCObject*) {
+    stepOptionIndex(m_blurTypeIndex, static_cast<int>(BLUR_TYPE_OPTIONS.size()), 1);
+    commitOption("video-blur-type", BLUR_TYPE_OPTIONS[m_blurTypeIndex], false);
+    updateBlurTypeLabel();
+    updateBlurIntensityVisibility();
+}
+
+void VideoSettingsPopup::updateBlurTypeLabel() {
+    if (!m_blurTypeLabel) return;
+    m_blurTypeLabel->setString(BLUR_TYPE_NAMES[m_blurTypeIndex]);
+    switch (m_blurTypeIndex) {
+        case 0: m_blurTypeLabel->setColor({180, 180, 180}); break;
+        case 1: m_blurTypeLabel->setColor({100, 200, 255}); break;
+        case 2: m_blurTypeLabel->setColor({255, 160, 255}); break;
+    }
+}
+
+void VideoSettingsPopup::updateBlurIntensityVisibility() {
+    bool show = (m_blurTypeIndex != 0);
+    if (m_blurIntensityMenu)       m_blurIntensityMenu->setVisible(show);
+    if (m_blurIntensityLabel)      m_blurIntensityLabel->setVisible(show);
+    if (m_blurIntensityTitleLabel) m_blurIntensityTitleLabel->setVisible(show);
+}
+
+
+void VideoSettingsPopup::onBlurIntensityPrev(CCObject*) {
+    stepOptionIndex(m_blurIntensityIndex, static_cast<int>(BLUR_INTENSITY_OPTIONS.size()), -1);
+    commitOption("video-blur-intensity", BLUR_INTENSITY_OPTIONS[m_blurIntensityIndex], false);
+    updateBlurIntensityLabel();
+}
+
+void VideoSettingsPopup::onBlurIntensityNext(CCObject*) {
+    stepOptionIndex(m_blurIntensityIndex, static_cast<int>(BLUR_INTENSITY_OPTIONS.size()), 1);
+    commitOption("video-blur-intensity", BLUR_INTENSITY_OPTIONS[m_blurIntensityIndex], false);
+    updateBlurIntensityLabel();
+}
+
+void VideoSettingsPopup::updateBlurIntensityLabel() {
+    if (!m_blurIntensityLabel) return;
+    m_blurIntensityLabel->setString(BLUR_INTENSITY_NAMES[m_blurIntensityIndex]);
+}
+
+
+void VideoSettingsPopup::onRotationPrev(CCObject*) {
+    stepOptionIndex(m_rotationIndex, static_cast<int>(ROTATION_OPTIONS.size()), -1);
+    int newRot = ROTATION_OPTIONS[m_rotationIndex];
+    commitOption("video-rotation", newRot, false);
+    updateRotationLabel();
+    LayerBackgroundManager::get().broadcastRotationUpdate(newRot);
+}
+
+void VideoSettingsPopup::onRotationNext(CCObject*) {
+    stepOptionIndex(m_rotationIndex, static_cast<int>(ROTATION_OPTIONS.size()), 1);
+    int newRot = ROTATION_OPTIONS[m_rotationIndex];
+    commitOption("video-rotation", newRot, false);
+    updateRotationLabel();
+    LayerBackgroundManager::get().broadcastRotationUpdate(newRot);
+}
+
+void VideoSettingsPopup::updateRotationLabel() {
+    if (!m_rotationLabel) return;
+    m_rotationLabel->setString(fmt::format("{} deg", ROTATION_OPTIONS[m_rotationIndex]).c_str());
+    if (m_rotationIndex == 0) {
+        m_rotationLabel->setColor({100, 255, 200});
+    } else {
+        m_rotationLabel->setColor({255, 200, 100});
+    }
+}
+
+
+void VideoSettingsPopup::onClearRAM(CCObject*) {
+    LayerBackgroundManager::get().clearCachedVideoMemory();
+    updateRAMLabel();
+    PopupManager::get().alert(
+        "RAM Cleared",
+        "All video decode buffers have been released."
+    ).showInstant();
+}
+
+void VideoSettingsPopup::updateRAMLabel() {
+    if (!m_ramLabel) return;
+    size_t totalBytes = LayerBackgroundManager::get().getTotalVideoRAMBytes();
+    float mb = static_cast<float>(totalBytes) / (1024.0f * 1024.0f);
+    if (mb < 0.1f) {
+        m_ramLabel->setString("0 MB");
+        m_ramLabel->setColor({100, 255, 100});
+    } else {
+        m_ramLabel->setString(fmt::format("{:.0f} MB", mb).c_str());
+        m_ramLabel->setColor(mb > 200.0f ? ccColor3B{255, 100, 100} : ccColor3B{100, 255, 100});
+    }
+}
+
+
+void VideoSettingsPopup::onClearDiskCache(CCObject*) {
+    int removed = paimon::video::VideoDiskCache::deleteAllCaches();
+    PopupManager::get().alertFormat(
+        "Cache Cleared",
+        "Removed {} cached file(s).\nNext playback will rebuild the cache.",
+        removed
+    ).showInstant();
+}

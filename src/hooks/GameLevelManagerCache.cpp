@@ -1,0 +1,66 @@
+// disk-cache user searches; browse filters and profiles stay native and fresh.
+
+#include <Geode/Geode.hpp>
+#include <Geode/modify/GameLevelManager.hpp>
+
+#include "../utils/GDRobTopCache.hpp"
+#include "../core/RuntimeLifecycle.hpp"
+
+using namespace geode::prelude;
+
+namespace {
+
+bool shouldUseCache() {
+    return paimon::gd::GDRobTopCache::get().isEnabled() && !paimon::isRuntimeShuttingDown();
+}
+
+void deliverCachedResponse(
+    GameLevelManager* self,
+    std::string const& response,
+    std::string const& tag,
+    void (GameLevelManager::*handler)(std::string, std::string)
+) {
+    Loader::get()->queueInMainThread([self, response, tag, handler]() {
+        if (paimon::isRuntimeShuttingDown()) return;
+        (self->*handler)(response, tag);
+    });
+}
+
+void maybeStore(std::string const& category, std::string const& key, std::string const& response, std::time_t ttl) {
+    if (!shouldUseCache() || key.empty()) return;
+    auto body = static_cast<std::string>(response);
+    if (body.empty() || body == "-1") return;
+    paimon::gd::GDRobTopCache::get().store(category, key, body, ttl);
+}
+
+bool tryServeCached(
+    GameLevelManager* self,
+    char const* key,
+    std::string const& category,
+    void (GameLevelManager::*handler)(std::string, std::string)
+) {
+    if (!key || !*key) return false;
+    auto cached = paimon::gd::GDRobTopCache::get().lookup(category, key);
+    if (!cached) return false;
+    deliverCachedResponse(self, *cached, key, handler);
+    return true;
+}
+
+} // namespace
+
+// browse filters go stale and profiles carry relationship state; users only
+class $modify(PaimonRobTopCacheGameLevelManager, GameLevelManager) {
+    void getUsers(GJSearchObject* object) {
+        if (shouldUseCache() && object &&
+            tryServeCached(this, object->getKey(), "users",
+                           &GameLevelManager::onGetUsersCompleted)) {
+            return;
+        }
+        GameLevelManager::getUsers(object);
+    }
+
+    void onGetUsersCompleted(std::string response, std::string tag) {
+        maybeStore("users", static_cast<std::string>(tag), response, paimon::gd::kCacheTTLWeek);
+        GameLevelManager::onGetUsersCompleted(response, tag);
+    }
+};
